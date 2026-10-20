@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "github-private-manager"
-version = "1.1.0"
+version = "1.1.1"
 description = "將公開 GitHub Repository 一鍵建立為私人副本的 Python 圖形工具"
 readme = "README.md"
 requires-python = ">=3.11"
