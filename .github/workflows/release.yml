@@ -6,6 +6,7 @@ on:
     paths:
       - 'src/**'
       - 'pyproject.toml'
+      - 'releases/**'
       - '.github/workflows/release.yml'
   workflow_dispatch:
 
@@ -49,16 +50,23 @@ jobs:
           path: |
             dist/GitHubPrivateManager.exe
             dist/SHA256SUMS.txt
-      - name: Publish version when absent
+      - name: Publish or update Traditional Chinese Release Notes
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
           $tag = "v$version"
+          $notesFile = "releases/$tag.md"
+          if (-not (Test-Path -LiteralPath $notesFile)) {
+            throw "缺少 $notesFile；發佈前必須提供香港書面繁體中文 Release Notes。"
+          }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            Write-Output "Release $tag already exists; skipping."
-            exit 0
+            gh release edit $tag --title "GitHub Private Manager $tag" --notes-file $notesFile
+          } else {
+            gh release create $tag dist/GitHubPrivateManager.exe dist/SHA256SUMS.txt --title "GitHub Private Manager $tag" --notes-file $notesFile --target $env:GITHUB_SHA
           }
-          gh release create $tag dist/GitHubPrivateManager.exe dist/SHA256SUMS.txt --title "$tag" --generate-notes --target $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) {
+            throw "發佈或更新 $tag 失敗。"
+          }
