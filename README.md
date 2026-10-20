@@ -1,55 +1,43 @@
 # GitHub Private Manager
 
-透過 Windows 圖形介面，將公開 GitHub Repository 建立為**獨立的私人副本**，並安全地檢查及同步原作者的後續更新。適合不熟悉 Git 指令的使用者。
+一個簡潔的 Windows Python 圖形工具，將**公開 GitHub Repository 一鍵建立為自己帳戶下的 Private Repository**。不需要使用者學習 Git 指令。
 
-> 本工具建立的是獨立 Private Repository，**不是 GitHub Fork**。工具不會公開原作者的程式碼，亦不會將你的私人修改推送到原作者的 Repository。
+> 本工具建立**獨立私人副本**，並非 GitHub 的 Fork；不會追蹤或同步原作者後續更新。
 
-## 主要功能
+## 使用方式
 
-- 輸入公開 Repository 網址，一次建立私人副本及本地專案。
-- 保留原始預設分支的提交歷史及 Git Tags，並設定 `upstream`（原作者）和 `origin`（你的私人副本）。
-- 管理多個專案，檢查原作者有沒有新提交。
-- 只在可安全 Fast-forward 時同步；遇到未提交變更或分支分歧會停止操作，**不會強制覆蓋資料**。
-- 建立時強制指定 Private，並在後續同步推送前再次核實其 Private 狀態；不儲存 GitHub 密碼或 Token。
-
-## Windows 使用方法
-
-1. 安裝 [Git for Windows](https://git-scm.com/downloads/win) 和 [GitHub CLI](https://cli.github.com/)。
-2. 下載 [Releases](../../releases) 的 `GitHubPrivateManager.exe` 並啟動；第一次使用時按「登入 GitHub」，透過瀏覽器完成登入。
-3. 貼上原始公開 GitHub Repository 網址。程式會建議私人副本名稱；按需要選擇本地路徑。
-4. 按「建立私人副本」。完成後，在「管理與同步」分頁按「檢查原作者更新」或「安全同步更新」。
-
-**重要：** EXE 內已包含 Python GUI 執行環境，但仍需要 Git for Windows 及 GitHub CLI。首個版本未提供程式碼簽署，Windows SmartScreen 可能顯示未知發行者警告。請只從此 Repository 的 Release 下載，並核對 SHA-256。
-
-## 原始碼執行
-
-需要 Python 3.11 或以上：
+需要 **Python 3.11 或以上**、已安裝並登入 GitHub 的 **Git for Windows**，並可連接 GitHub。
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-github-private-manager
+python -m pip install -r requirements.txt
+python main.py
 ```
 
-執行測試：
+1. 貼上公開 Repository 的網址，例如 `https://github.com/owner/project`。
+2. 程式自動填寫原始專案名稱；如有需要，可更改私人副本名稱。
+3. 按 **建立私人副本**。完成後可直接開啟新的 Private Repository。
+
+正常情況下，程式會透過 `git credential fill` 使用 Git Credential Manager 已保存的 GitHub 憑證。**不需要另外安裝 GitHub CLI**。如現有 Git 憑證沒有 GitHub API 建立 Repository 的權限，可展開「其他登入方式」臨時提供具所需權限的 GitHub Token；程式不會將 Token 寫入設定檔、Repository 或日誌。
+
+## 複製範圍與安全措施
+
+- 保留一般 Git **Commit History、所有 Branches 及 Tags**；優先推送原有預設分支。
+- 不複製 Issues、Pull Requests、Secrets、Wiki、GitHub 平台設定、Git LFS 實際物件或 Git Submodule 內容。
+- 使用臨時 Bare Clone，完成操作後刪除暫存目錄；不建立永久本地專案及管理清單。
+- 建立時指定 **Private**，並在推送前再次透過 GitHub API 核實私隱設定。
+- **預設停用目標 Repo 的 GitHub Actions**，防止複製到的第三方工作流程在首次 Push 時自動執行；日後如有需要，可自行在 GitHub Settings 啟用。
+- 如目標名稱已存在，會停止而不覆蓋；不會刪除 GitHub Repository、強制推送或修改原始 Repository。
+- 若遠端已建立但推送中途失敗，**遠端可能保留部分內容**，程式不會自動刪除；請先按提供的連結檢查，避免重複建立。
+- 依賴 GitHub 對單一檔案、Repository 大小和受保護分支的既有限制，某些大型或特殊專案可能無法完整複製。
+
+## 開發及測試
 
 ```powershell
-python -m pytest
+python -m pip install -e ".[dev]"
+python -m pytest -q
 ruff check .
 ```
 
-## 安全及限制
+GitHub Actions 只執行 Python 測試及靜態檢查；**目前不編譯 EXE，亦不建立新的二進制 Release**。舊版 v1.0.0 Release 僅作歷史保留。
 
-- 僅支援 `https://github.com/擁有者/Repository` 形式的**公開且非空白** Repository；目前只建立至已登入的個人 GitHub 帳戶。
-- 不會複製原作者的 Issues、Pull Requests、Actions Secrets、GitHub 設定或所有非預設分支；只複製**預設分支歷史及 Tags**。不會下載 Git LFS 的檔案內容或 submodules 的內容，可能需要另行處理。
-- 同步只支援來源及本地分支仍同名、且可以 Fast-forward 的情況；來源刪除／改名預設分支、雙方提交分歧或本地工作目錄有變更時不會自動修復。
-- 建立 Repository 後若網絡中斷或 Tags 推送失敗，**不會自動刪除**已建立的 GitHub Repository 或本地檔案。請檢查 GitHub 狀態後再處理；避免重覆建立同名項目。
-- 只保留專案位置、來源、目標和分支在本機 `%LOCALAPPDATA%\GitHubPrivateManager\projects.json`。GitHub 登入由官方 `gh` CLI 管理。
-- 本工具只操作你明確選擇的專案；未提供刪除 Repository、Force Push 或強制覆蓋功能。
-
-## 開發及發佈
-
-使用 `src/` 結構、PySide6、pytest、Ruff、PyInstaller。提交 Pull Request 時執行 CI；合併至 `main` 後由 GitHub Actions 在 Windows 編譯 EXE。當 `pyproject.toml` 版本標籤尚未存在時，Release 工作流程才會建立相應版本，避免每次提交重覆發佈。
-
-本 Repository 為私人專案，目前沒有對外公開的軟件授權條款。
+本專案使用香港書面繁體中文；必要技術術語保留英文。Repository 為私人專案，目前沒有對外公開授權條款。

@@ -1,325 +1,211 @@
-"""Windows 圖形介面入口。"""
+"""一鍵建立 GitHub 私人副本的 PySide6 介面。"""
 
 from __future__ import annotations
 
-import subprocess
 import sys
-from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-from github_private_manager.core import (
-    GitHubManager,
-    ManagerError,
-    Project,
-    ProjectStore,
-    parse_public_url,
-)
+from github_private_manager.core import CopyError, CopyResult, PrivateCopier, parse_url
 
 
-class Task(QObject):
+class CopyTask(QObject):
     finished = Signal(object)
     failed = Signal(str)
     progress = Signal(str)
 
-    def __init__(self, operation):
+    def __init__(self, source: str, target: str, token: str):
         super().__init__()
-        self.operation = operation
+        self.source = source
+        self.target = target
+        self.token = token
 
     @Slot()
-    def execute(self):
+    def run(self) -> None:
         try:
-            result = self.operation(self.progress.emit)
-        except (ManagerError, OSError, ValueError) as exc:
+            result = PrivateCopier().create(
+                self.source, self.target, self.token, self.progress.emit
+            )
+        except CopyError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:
-            self.failed.emit(f"操作發生未預期錯誤：{type(exc).__name__}: {exc}")
+            self.failed.emit(f"發生未預期錯誤（{type(exc).__name__}），請檢查 GitHub 狀態。")
         else:
             self.finished.emit(result)
-
-
-def default_workspace() -> Path:
-    preferred = Path("R:/Github")
-    return preferred if preferred.is_dir() else Path.home() / "GitHub"
+        finally:
+            self.token = ""
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.manager = GitHubManager()
-        self.store: ProjectStore = self.manager.store
-        self._threads: list[QThread] = []
-        self._active = False
         self.setWindowTitle("GitHub Private Manager")
-        self.resize(820, 680)
+        self.resize(650, 430)
+        self._busy = False
+        self._name_modified = False
+        self._thread: QThread | None = None
+        self._result_url = ""
 
-        central = QWidget()
+        central = QWidget(self)
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
-        self.tabs = QTabWidget()
-        layout.addWidget(self.tabs)
-        self.tabs.addTab(self._make_create_tab(), "建立私人副本")
-        self.tabs.addTab(self._make_manage_tab(), "管理與同步")
+        layout.setSpacing(14)
+        heading = QLabel("建立 GitHub 私人副本")
+        font = heading.font()
+        font.setPointSize(17)
+        font.setBold(True)
+        heading.setFont(font)
+        layout.addWidget(heading)
+        layout.addWidget(
+            QLabel("貼上公開 Repository 網址，複製全部 Branches、Tags 及 Commit History。")
+        )
 
-        login_bar = QHBoxLayout()
-        self.login_btn = QPushButton("登入 GitHub")
-        self.login_btn.clicked.connect(self.login)
-        login_bar.addWidget(self.login_btn)
-        self.refresh_auth_btn = QPushButton("檢查登入狀態")
-        self.refresh_auth_btn.clicked.connect(self.check_login)
-        login_bar.addWidget(self.refresh_auth_btn)
-        login_bar.addStretch()
-        layout.addLayout(login_bar)
-
-        layout.addWidget(QLabel("操作記錄"))
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setMaximumBlockCount(300)
-        layout.addWidget(self.log, stretch=1)
-        self.statusBar().showMessage("就緒")
-        self._controls = [
-            self.create_btn, self.check_btn, self.sync_btn, self.login_btn, self.refresh_auth_btn
-        ]
-        self.refresh_projects()
-        self._append("工具不會儲存 GitHub 密碼或存取權杖。")
-
-    def _make_create_tab(self) -> QWidget:
-        panel = QWidget()
-        box = QVBoxLayout(panel)
         form = QFormLayout()
         self.source_input = QLineEdit()
-        self.source_input.setPlaceholderText("https://github.com/擁有者/專案名稱")
-        self.source_input.editingFinished.connect(self.suggest_name)
-        form.addRow("原始公開 Repository：", self.source_input)
-        self.name_input = QLineEdit()
-        self.name_input.setPlaceholderText("例如：project-private")
-        form.addRow("私人 Repository 名稱：", self.name_input)
-        workspace_row = QHBoxLayout()
-        self.workspace_input = QLineEdit(str(default_workspace()))
-        workspace_row.addWidget(self.workspace_input)
-        browse_btn = QPushButton("瀏覽…")
-        browse_btn.clicked.connect(self.browse_workspace)
-        workspace_row.addWidget(browse_btn)
-        form.addRow("本地儲存位置：", workspace_row)
-        box.addLayout(form)
-        box.addWidget(QLabel("目標 Repo 固定為 Private；保留原始提交歷史、Tags 及 Upstream。"))
-        self.create_btn = QPushButton("建立私人副本")
-        self.create_btn.clicked.connect(self.create_project)
-        box.addWidget(self.create_btn)
-        box.addStretch()
-        self._browse_btn = browse_btn
-        return panel
+        self.source_input.setPlaceholderText("https://github.com/owner/project")
+        self.source_input.textChanged.connect(self._suggest_name)
+        form.addRow("公開 Repo 網址", self.source_input)
+        self.target_input = QLineEdit()
+        self.target_input.setPlaceholderText("自動使用原始 Repository 名稱")
+        self.target_input.textEdited.connect(self._mark_name_modified)
+        form.addRow("新 Repo 名稱", self.target_input)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("🔒 Private（固定）｜優先使用你現有的 Git 登入；不保留本地副本。"))
 
-    def _make_manage_tab(self) -> QWidget:
-        panel = QWidget()
-        box = QVBoxLayout(panel)
-        self.projects = QListWidget()
-        box.addWidget(self.projects)
+        self.advanced_button = QPushButton("其他登入方式（有需要才使用） ▸")
+        self.advanced_button.setFlat(True)
+        self.advanced_button.clicked.connect(self._toggle_advanced)
+        layout.addWidget(self.advanced_button)
+        self.token_input = QLineEdit()
+        self.token_input.setPlaceholderText("輸入具有建立私人 Repository 權限的 GitHub Token")
+        self.token_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.token_input.setVisible(False)
+        layout.addWidget(self.token_input)
+
         actions = QHBoxLayout()
-        self.refresh_btn = QPushButton("重新整理清單")
-        self.refresh_btn.clicked.connect(self.refresh_projects)
-        actions.addWidget(self.refresh_btn)
-        self.check_btn = QPushButton("檢查原作者更新")
-        self.check_btn.clicked.connect(self.check_updates)
-        actions.addWidget(self.check_btn)
-        self.sync_btn = QPushButton("安全同步更新")
-        self.sync_btn.clicked.connect(self.sync)
-        actions.addWidget(self.sync_btn)
-        box.addLayout(actions)
-        self.selected_detail = QLabel("選擇專案後可檢查或同步更新。")
-        self.selected_detail.setWordWrap(True)
-        box.addWidget(self.selected_detail)
-        self.projects.currentRowChanged.connect(self.project_selected)
-        open_btn = QPushButton("開啟私人 Repository 網頁")
-        open_btn.clicked.connect(self.open_selected)
-        box.addWidget(open_btn)
-        box.addStretch()
-        self._open_btn = open_btn
-        return panel
+        self.create_button = QPushButton("建立私人副本")
+        self.create_button.setDefault(True)
+        self.create_button.clicked.connect(self._create)
+        actions.addWidget(self.create_button)
+        self.open_button = QPushButton("開啟新 Repository")
+        self.open_button.setEnabled(False)
+        self.open_button.clicked.connect(self._open_result)
+        actions.addWidget(self.open_button)
+        layout.addLayout(actions)
+        layout.addWidget(QLabel("操作進度"))
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(100)
+        layout.addWidget(self.log, stretch=1)
+        self.statusBar().showMessage("就緒")
+
+    def _mark_name_modified(self, _: str) -> None:
+        self._name_modified = True
+
+    def _suggest_name(self, value: str) -> None:
+        if self._name_modified:
+            return
+        try:
+            _, repository = parse_url(value)
+        except CopyError:
+            return
+        self.target_input.setText(repository)
+
+    def _toggle_advanced(self) -> None:
+        visible = not self.token_input.isVisible()
+        self.token_input.setVisible(visible)
+        self.advanced_button.setText(
+            "其他登入方式 ▾" if visible else "其他登入方式（有需要才使用） ▸"
+        )
 
     def _append(self, message: str) -> None:
         self.log.appendPlainText(message)
-        self.statusBar().showMessage(message, 12000)
-
-    def suggest_name(self) -> None:
-        if self.name_input.text().strip():
-            return
-        try:
-            _, name = parse_public_url(self.source_input.text())
-        except ManagerError:
-            return
-        self.name_input.setText(f"{name}-private")
-
-    def browse_workspace(self) -> None:
-        selected = QFileDialog.getExistingDirectory(
-            self, "選擇儲存位置", self.workspace_input.text()
-        )
-        if selected:
-            self.workspace_input.setText(selected)
-
-    def login(self) -> None:
-        if sys.platform != "win32":
-            QMessageBox.information(self, "GitHub 登入", "請在終端機執行 gh auth login --web。")
-            return
-        try:
-            subprocess.Popen(
-                ["gh", "auth", "login", "--web", "--git-protocol", "https"],
-                creationflags=subprocess.CREATE_NEW_CONSOLE,
-            )
-            self._append("已開啟 GitHub 登入視窗。完成授權後請按「檢查登入狀態」。")
-        except OSError as exc:
-            QMessageBox.warning(self, "無法開啟登入", f"請先安裝 GitHub CLI。\n{exc}")
-
-    def check_login(self) -> None:
-        self._start(lambda note: self._check_login_task(note), lambda who: self._append(
-            f"GitHub 登入成功：{who}"
-        ))
-
-    def _check_login_task(self, note) -> str:
-        self.manager.prerequisites()
-        return self.manager.current_owner()
+        self.statusBar().showMessage(message)
 
     def _set_busy(self, busy: bool) -> None:
-        self._active = busy
-        for button in self._controls:
-            button.setEnabled(not busy)
-        self.refresh_btn.setEnabled(not busy)
-        self._browse_btn.setEnabled(not busy)
-        self._open_btn.setEnabled(not busy)
+        self._busy = busy
+        for control in (
+            self.create_button, self.source_input, self.target_input,
+            self.advanced_button, self.token_input,
+        ):
+            control.setEnabled(not busy)
+        self.create_button.setText("建立中……" if busy else "建立私人副本")
 
-    def _start(self, operation, on_success) -> None:
-        if self._active:
+    def _create(self) -> None:
+        if self._busy:
             return
+        source = self.source_input.text().strip()
+        target = self.target_input.text().strip()
+        try:
+            parse_url(source)
+            from github_private_manager.core import validate_name
+
+            validate_name(target)
+        except CopyError as exc:
+            QMessageBox.warning(self, "請檢查輸入", str(exc))
+            return
+        token = self.token_input.text().strip()
+        self.token_input.clear()
+        self._result_url = ""
+        self.open_button.setEnabled(False)
+        self.log.clear()
         self._set_busy(True)
         thread = QThread(self)
-        task = Task(operation)
+        task = CopyTask(source, target, token)
         task.moveToThread(thread)
-        self._threads.append(thread)
-        thread.started.connect(task.execute)
+        self._thread = thread
+        thread.started.connect(task.run)
         task.progress.connect(self._append)
-        task.finished.connect(on_success)
+        task.finished.connect(self._success)
+        task.failed.connect(self._failure)
         task.finished.connect(thread.quit)
-        task.failed.connect(self._error)
         task.failed.connect(thread.quit)
         thread.finished.connect(task.deleteLater)
-        thread.finished.connect(lambda: self._task_done(thread))
+        thread.finished.connect(self._thread_done)
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
-    def _task_done(self, thread: QThread) -> None:
-        if thread in self._threads:
-            self._threads.remove(thread)
+    @Slot(object)
+    def _success(self, result: CopyResult) -> None:
+        self._result_url = result.url
+        self.open_button.setEnabled(True)
+        self._append(f"建立成功：{result.url}（{result.branches} 個分支、{result.tags} 個 Tags）")
+        QMessageBox.information(self, "建立成功", f"私人 Repository 已建立：\n{result.url}")
+
+    @Slot(str)
+    def _failure(self, message: str) -> None:
+        self._append(f"未完成：{message}")
+        QMessageBox.warning(self, "未能完成", message)
+
+    @Slot()
+    def _thread_done(self) -> None:
+        self._thread = None
         self._set_busy(False)
 
-    def _error(self, message: str) -> None:
-        self._append(f"失敗：{message}")
-        QMessageBox.warning(self, "操作未完成", message)
-
-    def create_project(self) -> None:
-        source = self.source_input.text().strip()
-        name = self.name_input.text().strip()
-        workspace = Path(self.workspace_input.text().strip())
-        if not source or not name or not self.workspace_input.text().strip():
-            QMessageBox.information(self, "資料未齊全", "請填寫來源網址、名稱及儲存位置。")
-            return
-        self._append(f"準備建立：{name}")
-        self._start(
-            lambda note: self.manager.create(source, name, workspace, note),
-            self._created,
-        )
-
-    def _created(self, project: Project) -> None:
-        self.refresh_projects()
-        self.tabs.setCurrentIndex(1)
-        self._append(f"建立成功：{project.target}")
-        QMessageBox.information(
-            self, "建立成功", f"私人 Repository：{project.target}\n本地位置：{project.folder}"
-        )
-
-    def refresh_projects(self) -> None:
-        try:
-            items = self.store.load()
-        except ManagerError as exc:
-            self._error(str(exc))
-            return
-        self.projects.clear()
-        self._project_items = items
-        for project in items:
-            self.projects.addItem(f"{project.target}   ←   {project.source}")
-        if items:
-            self.projects.setCurrentRow(0)
-        else:
-            self.selected_detail.setText("尚未建立私人副本。")
-
-    def selected_project(self) -> Project | None:
-        row = self.projects.currentRow()
-        if row < 0 or row >= len(self._project_items):
-            QMessageBox.information(self, "請選擇專案", "請先在清單中選擇一個 Repository。")
-            return None
-        return self._project_items[row]
-
-    def project_selected(self, row: int) -> None:
-        if 0 <= row < len(self._project_items):
-            p = self._project_items[row]
-            self.selected_detail.setText(
-                f"來源：{p.source}\n私人副本：{p.target}\n本地位置：{p.folder}\n分支：{p.branch}"
-            )
-
-    def check_updates(self) -> None:
-        project = self.selected_project()
-        if project:
-            self._start(
-                lambda note: self.manager.check_updates(project, note),
-                lambda result: self._append(result.description),
-            )
-
-    def sync(self) -> None:
-        project = self.selected_project()
-        if project is None:
-            return
-        answer = QMessageBox.question(
-            self, "確認同步", f"檢查並同步 {project.source} 至 {project.target}？\n"
-            "如本地存在未提交變更或分支分歧，程式會停止同步。",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self._start(
-            lambda note: self.manager.sync(project, note),
-            self._sync_finished,
-        )
-
-    def _sync_finished(self, result: str) -> None:
-        self._append(result)
-        QMessageBox.information(self, "同步結果", result)
-
-    def open_selected(self) -> None:
-        project = self.selected_project()
-        if project:
-            QDesktopServices.openUrl(QUrl(f"https://github.com/{project.target}"))
+    def _open_result(self) -> None:
+        if self._result_url:
+            QDesktopServices.openUrl(QUrl(self._result_url))
 
     def closeEvent(self, event) -> None:
-        if self._active:
-            QMessageBox.information(self, "操作進行中", "請完成目前的 Git 操作後再關閉程式。")
+        if self._busy:
+            QMessageBox.information(self, "操作進行中", "請在目前複製操作完成後關閉程式。")
             event.ignore()
-            return
-        super().closeEvent(event)
+        else:
+            super().closeEvent(event)
 
 
 def main() -> None:
