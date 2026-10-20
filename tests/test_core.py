@@ -5,10 +5,10 @@ import pytest
 from github_private_manager.core import (
     CopyError,
     PrivateCopier,
+    parse_refs,
     parse_url,
     token_from_git,
     validate_name,
-    parse_refs,
 )
 
 
