@@ -140,6 +140,22 @@ class GitHubAPI:
         return data
 
 
+
+
+def parse_refs(output: str) -> dict[str, str]:
+    """比較來源與目的 Git refs 的名稱及 SHA，忽略欄位空白差異。"""
+    refs: dict[str, str] = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not re.fullmatch(r"[0-9a-fA-F]{40,64}", fields[0]):
+            raise CopyError("Git 回傳的分支或 Tags 資料格式不正確。")
+        sha, ref = fields
+        if ref in refs or not ref.startswith(("refs/heads/", "refs/tags/")):
+            raise CopyError("Git 回傳的分支或 Tags 清單不正確。")
+        refs[ref] = sha.lower()
+    return refs
+
+
 @dataclass(frozen=True)
 class CopyResult:
     url: str
@@ -198,6 +214,7 @@ class PrivateCopier:
             raise CopyError("你已經有同名 Repository，請更改私人副本名稱。")
         destination = f"https://github.com/{target}.git"
         created = False
+        creation_attempted = False
         try:
             with tempfile.TemporaryDirectory(prefix="github-private-manager-") as tmp:
                 bare = Path(tmp) / "source.git"
@@ -215,6 +232,7 @@ class PrivateCopier:
                     .splitlines()
                 )
                 note("正在建立全新的 Private Repository……")
+                creation_attempted = True
                 new = api.request(
                     "POST", "/user/repos",
                     {"name": target_name, "private": True, "auto_init": False},
@@ -229,7 +247,18 @@ class PrivateCopier:
                 if not verified or verified.get("private") is not True:
                     raise CopyError("未能再次確認 Repository 私隱設定，已停止推送。")
                 note("正在停用新 Repo 的 GitHub Actions，防止來源工作流程自動執行……")
-                api.request("PUT", f"{target_path}/actions/permissions", {"enabled": False})
+                try:
+                    api.request("PUT", f"{target_path}/actions/permissions", {"enabled": False})
+                    action_policy = api.request("GET", f"{target_path}/actions/permissions")
+                    if not action_policy or action_policy.get("enabled") is not False:
+                        raise CopyError("未能核實 GitHub Actions 已停用，尚未推送任何內容。")
+                except CopyError as exc:
+                    raise CopyError(
+                        "無法安全停用 GitHub Actions；尚未推送來源內容。"
+                        "請使用具有 Repository Administration 權限的憑證，"
+                        "或先在 GitHub 網頁檢查新建的私人 Repository。"
+                        f"\n詳細原因：{exc}"
+                    ) from exc
                 auth_env = self._push_env(token)
                 note("正在推送預設分支……")
                 self.git(
@@ -242,6 +271,20 @@ class PrivateCopier:
                 note(f"正在複製全部 {branches} 個分支及 {tags} 個 Tags……")
                 self.git(["push", "--all", destination], cwd=bare, env=auth_env)
                 self.git(["push", "--tags", destination], cwd=bare, env=auth_env)
+                note("正在核對所有分支與 Tags 已完整複製……")
+                expected = self.git(
+                    ["for-each-ref", "--format=%(objectname) %(refname)",
+                     "refs/heads", "refs/tags"], cwd=bare,
+                )
+                actual = self.git(
+                    ["ls-remote", "--refs", destination,
+                     "refs/heads/*", "refs/tags/*"],
+                    cwd=bare, env=auth_env,
+                )
+                if parse_refs(expected) != parse_refs(actual):
+                    raise CopyError(
+                        "遠端分支或 Tags 與來源不一致；可能只複製了部分內容。"
+                    )
                 current = api.request("GET", target_path)
                 if not current or current.get("private") is not True:
                     raise CopyError("複製完成，但無法確認目標為 Private，請立即在 GitHub 檢查。")
@@ -258,6 +301,12 @@ class PrivateCopier:
                 raise CopyError(
                     f"私人 Repository 已建立，但複製或驗證未全部完成："
                     f"https://github.com/{target}。請先檢查該網頁；原有資料不會被刪除。"
+                    f"\n詳細原因：{str(exc).replace(token, '[已隱藏]')}"
+                ) from exc
+            if creation_attempted:
+                raise CopyError(
+                    "GitHub 建立 Repository 的結果未能確認。請先檢查帳戶內"
+                    f"是否已有 https://github.com/{target}，避免重複建立。"
                     f"\n詳細原因：{str(exc).replace(token, '[已隱藏]')}"
                 ) from exc
             raise CopyError(str(exc).replace(token, "[已隱藏]")) from exc
