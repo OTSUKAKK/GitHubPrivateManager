@@ -116,7 +116,7 @@ class GitHubAPI:
         request = Request(f"https://api.github.com{path}", body, headers, method=method)
         try:
             with urlopen(request, timeout=45) as response:
-                data = json.load(response)
+                data = {} if response.status == 204 else json.load(response)
         except HTTPError as exc:
             if exc.code == 404 and allow_404:
                 return None
@@ -125,7 +125,9 @@ class GitHubAPI:
             if exc.code == 401:
                 raise CopyError("GitHub 登入憑證無效，請重新登入或使用其他存取權杖。") from exc
             if exc.code == 403:
-                raise CopyError("GitHub 拒絕操作：憑證可能沒有建立私人 Repository 的權限。") from exc
+                raise CopyError(
+                    "GitHub 拒絕操作：憑證可能沒有建立私人 Repository 的權限。"
+                ) from exc
             if exc.code == 422:
                 raise CopyError("GitHub 拒絕建立 Repository；名稱可能已被使用。") from exc
             raise CopyError(f"GitHub API 回應錯誤（HTTP {exc.code}）。") from exc
@@ -226,6 +228,8 @@ class PrivateCopier:
                 verified = api.request("GET", target_path)
                 if not verified or verified.get("private") is not True:
                     raise CopyError("未能再次確認 Repository 私隱設定，已停止推送。")
+                note("正在停用新 Repo 的 GitHub Actions，防止來源工作流程自動執行……")
+                api.request("PUT", f"{target_path}/actions/permissions", {"enabled": False})
                 auth_env = self._push_env(token)
                 note("正在推送預設分支……")
                 self.git(

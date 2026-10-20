@@ -79,6 +79,10 @@ class FakeAPI:
             if method == "GET" and allow_404:
                 return {"private": True} if self.already_exists else None
             return {"private": True, "default_branch": "develop"}
+        if method == "PUT":
+            assert path == "/repos/mine/source-private/actions/permissions"
+            assert payload == {"enabled": False}
+            return {}
         if method == "POST":
             assert path == "/user/repos"
             assert payload == {"name": "source-private", "private": True, "auto_init": False}
@@ -124,6 +128,7 @@ def test_copies_every_branch_and_tag(monkeypatch):
             assert env["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
             assert "secret-token" not in " ".join(cmd)
     assert FakeAPI.calls[-1][0] == "GET"
+    assert any(c[0] == "PUT" for c in FakeAPI.calls)
 
 
 def test_existing_repo_stops_before_clone(monkeypatch):
