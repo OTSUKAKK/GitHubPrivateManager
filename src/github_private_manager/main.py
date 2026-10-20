@@ -302,8 +302,12 @@ class MainWindow(QMainWindow):
             return
         self._start(
             lambda note: self.manager.sync(project, note),
-            lambda result: (self._append(result), QMessageBox.information(self, "同步結果", result)),
+            self._sync_finished,
         )
+
+    def _sync_finished(self, result: str) -> None:
+        self._append(result)
+        QMessageBox.information(self, "同步結果", result)
 
     def open_selected(self) -> None:
         project = self.selected_project()
