@@ -1,137 +1,149 @@
-import json
 from pathlib import Path
 
 import pytest
 
 from github_private_manager.core import (
-    GitHubManager,
-    ManagerError,
-    Project,
-    ProjectStore,
-    UpdateStatus,
-    parse_public_url,
-    validate_repo_name,
+    CopyError,
+    PrivateCopier,
+    parse_url,
+    token_from_git,
+    validate_name,
 )
 
 
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
-        ("https://github.com/owner/repo", ("owner", "repo")),
-        ("https://github.com/owner/repo.git/", ("owner", "repo")),
-        (" https://GitHub.com/X-1/Tool_2 ", ("X-1", "Tool_2")),
+        ("https://github.com/a/b", ("a", "b")),
+        ("https://github.com/owner-name/repo_2.git/", ("owner-name", "repo_2")),
+        (" https://GitHub.com/Me/Project ", ("Me", "Project")),
     ],
 )
-def test_parse_public_url(url, expected):
-    assert parse_public_url(url) == expected
+def test_url_parsing(url, expected):
+    assert parse_url(url) == expected
 
 
 @pytest.mark.parametrize(
     "url",
     [
-        "http://github.com/owner/repo",
-        "https://evil.example/owner/repo",
-        "https://github.com/owner/repo/tree/main",
-        "https://github.com/owner/repo?token=value",
-        "https://name:secret@github.com/owner/repo",
-        "https://github.com/owner/..",
-        "https://github.com/owner/repo#readme",
+        "http://github.com/a/b",
+        "https://user:pass@github.com/a/b",
+        "https://evil.example/a/b",
+        "https://github.com/a/b/tree/main",
+        "https://github.com/a/b?token=123",
+        "https://github.com/a/..",
+        "https://github.com/a/b#section",
     ],
 )
-def test_reject_invalid_source_url(url):
-    with pytest.raises(ManagerError):
-        parse_public_url(url)
+def test_reject_bad_urls(url):
+    with pytest.raises(CopyError):
+        parse_url(url)
 
 
-def test_validate_repo_name():
-    assert validate_repo_name(" sample-private ") == "sample-private"
-    with pytest.raises(ManagerError):
-        validate_repo_name("../wrong")
+def test_name_check():
+    assert validate_name(" repo-private ") == "repo-private"
+    with pytest.raises(CopyError):
+        validate_name("../oops")
 
 
-def test_project_store_round_trip(tmp_path):
-    store = ProjectStore(tmp_path / "config" / "projects.json")
-    project = Project("source/repo", "mine/repo-private", str(tmp_path / "repo"), "main")
-    store.add(project)
-    assert store.load() == [project]
-    with pytest.raises(ManagerError):
-        store.add(project)
-    data = json.loads(store.file_path.read_text(encoding="utf-8"))
-    assert data[0]["source"] == "source/repo"
-    assert "token" not in json.dumps(data)
+def test_git_credentials_accept_matching_host():
+    def fake_git(args, *, input_text=None):
+        assert args == ["credential", "fill"]
+        assert input_text == "protocol=https\nhost=github.com\n\n"
+        return "protocol=https\nhost=github.com\nusername=me\npassword=secret-token"
+
+    assert token_from_git(fake_git) == "secret-token"
 
 
-def test_status_messages():
-    assert "安全同步" in UpdateStatus(0, 2, False).description
-    assert "分歧" in UpdateStatus(1, 2, False).description
-    assert "未提交" in UpdateStatus(0, 2, True).description
+def test_git_credentials_reject_unexpected_host():
+    with pytest.raises(CopyError, match="並非 github.com"):
+        token_from_git(lambda *args, **kwargs: "protocol=https\nhost=evil.com\npassword=secret")
 
 
-def test_sync_refuses_divergent_branches(tmp_path, monkeypatch):
-    folder = tmp_path / "repo"
-    (folder / ".git").mkdir(parents=True)
-    project = Project("source/original", "mine/target", str(folder), "main")
+class FakeAPI:
+    calls = []
+    already_exists = False
+    no_private = False
+
+    def __init__(self, token):
+        assert token == "secret-token"
+
+    def request(self, method, path, payload=None, *, authenticated=True, allow_404=False):
+        self.calls.append((method, path, payload, authenticated, allow_404))
+        if path == "/user":
+            return {"login": "mine"}
+        if path == "/repos/public/source":
+            assert not authenticated
+            return {"private": False, "default_branch": "develop"}
+        if path == "/repos/mine/source-private":
+            if method == "GET" and allow_404:
+                return {"private": True} if self.already_exists else None
+            return {"private": True, "default_branch": "develop"}
+        if method == "POST":
+            assert path == "/user/repos"
+            assert payload == {"name": "source-private", "private": True, "auto_init": False}
+            return {"private": not self.no_private, "full_name": "mine/source-private"}
+        raise AssertionError((method, path))
+
+
+def build_copy(monkeypatch, fake_git):
+    import github_private_manager.core as core
+
+    monkeypatch.setattr(core.shutil, "which", lambda _: "/usr/bin/git")
+    FakeAPI.calls = []
+    FakeAPI.already_exists = False
+    FakeAPI.no_private = False
+    return PrivateCopier(git=fake_git, api_class=FakeAPI)
+
+
+def test_copies_every_branch_and_tag(monkeypatch):
     calls = []
 
-    def fake_command(args: list[str], cwd: Path | None):
-        calls.append(args)
-        command = " ".join(args)
-        if "remote get-url origin" in command:
-            return "https://github.com/mine/target.git"
-        if "remote get-url upstream" in command:
-            return "https://github.com/source/original.git"
-        if "branch --show-current" in command:
-            return "main"
-        if "repo view mine/target" in command:
-            return "true"
-        if "rev-list" in command:
-            return "1 2"
+    def fake_git(args, *, cwd=None, env=None, input_text=None):
+        calls.append((args, cwd, env))
+        if args[:2] == ["for-each-ref", "--format=%(refname)"]:
+            return (
+                "refs/heads/develop\nrefs/heads/feature" if args[2] == "refs/heads"
+                else "refs/tags/v1\nrefs/tags/v2"
+            )
         return ""
 
-    manager = GitHubManager(ProjectStore(tmp_path / "projects.json"), fake_command)
-    with pytest.raises(ManagerError, match="人工合併"):
-        manager.sync(project)
-    assert not any(args[:2] == ["git", "push"] for args in calls)
-    assert not any(args[:2] == ["git", "merge"] for args in calls)
+    copier = build_copy(monkeypatch, fake_git)
+    result = copier.create("https://github.com/public/source", "source-private", "secret-token")
+    assert result.url == "https://github.com/mine/source-private"
+    assert (result.branches, result.tags) == (2, 2)
+    cmds = [x[0] for x in calls]
+    assert any(cmd[:2] == ["clone", "--bare"] for cmd in cmds)
+    assert any(cmd[:2] == ["push", "--all"] for cmd in cmds)
+    assert any(cmd[:2] == ["push", "--tags"] for cmd in cmds)
+    first_push = next(cmd for cmd in cmds if cmd[0] == "push")
+    assert "refs/heads/develop:refs/heads/develop" in first_push
+    for cmd, directory, env in calls:
+        if cmd[0] == "push":
+            assert isinstance(directory, Path)
+            assert env["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
+            assert "secret-token" not in " ".join(cmd)
+    assert FakeAPI.calls[-1][0] == "GET"
 
 
-def test_sync_fast_forward_pushes_only_private_target(tmp_path):
-    folder = tmp_path / "repo"
-    (folder / ".git").mkdir(parents=True)
-    project = Project("source/original", "mine/target", str(folder), "main")
+def test_existing_repo_stops_before_clone(monkeypatch):
+    calls = []
+    copier = build_copy(monkeypatch, lambda *args, **kw: calls.append(args))
+    FakeAPI.already_exists = True
+    with pytest.raises(CopyError, match="同名 Repository"):
+        copier.create("https://github.com/public/source", "source-private", "secret-token")
+    assert calls == []
+
+
+def test_unverified_private_never_pushes(monkeypatch):
     calls = []
 
-    def fake_command(args: list[str], cwd: Path | None):
+    def fake_git(args, **kwargs):
         calls.append(args)
-        command = " ".join(args)
-        if "remote get-url origin" in command:
-            return "https://github.com/mine/target.git"
-        if "remote get-url upstream" in command:
-            return "https://github.com/source/original.git"
-        if "branch --show-current" in command:
-            return "main"
-        if "repo view mine/target" in command:
-            return "true"
-        if "rev-list" in command:
-            return "0 3"
         return ""
 
-    manager = GitHubManager(ProjectStore(tmp_path / "projects.json"), fake_command)
-    assert "3 個" in manager.sync(project)
-    assert ["git", "merge", "--ff-only", "upstream/main"] in calls
-    assert ["git", "push", "origin", "main"] in calls
-
-
-def test_sync_blocks_changed_origin(tmp_path):
-    folder = tmp_path / "repo"
-    (folder / ".git").mkdir(parents=True)
-    project = Project("source/original", "mine/target", str(folder), "main")
-
-    def fake_command(args: list[str], cwd: Path | None):
-        if args[:4] == ["git", "remote", "get-url", "origin"]:
-            return "https://github.com/another/public.git"
-        return ""
-
-    manager = GitHubManager(ProjectStore(tmp_path / "projects.json"), fake_command)
-    with pytest.raises(ManagerError, match="網址已被修改"):
-        manager.sync(project)
+    copier = build_copy(monkeypatch, fake_git)
+    FakeAPI.no_private = True
+    with pytest.raises(CopyError, match="已建立，但複製或驗證未全部完成"):
+        copier.create("https://github.com/public/source", "source-private", "secret-token")
+    assert not any(cmd[0] == "push" for cmd in calls)
