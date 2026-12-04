@@ -13,15 +13,18 @@ permissions:
 jobs:
   publish:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ghpm-ci]
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - name: Set up isolated Python 3.12
+        shell: bash
+        run: |
+          uv venv --seed --python 3.12 .ci-venv
+          echo "$GITHUB_WORKSPACE/.ci-venv/bin" >> "$GITHUB_PATH"
+          .ci-venv/bin/python --version
       - name: 檢查版本及繁體中文說明
         id: version
         shell: bash
@@ -43,3 +46,8 @@ jobs:
               --title "GitHub Private Manager $TAG" \
               --notes-file "releases/$TAG.md"
           fi
+      - name: Clean job virtual environment
+        if: always()
+        shell: bash
+        run: |
+          python3 -c 'from pathlib import Path; import shutil; p=Path(".ci-venv"); shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else None'

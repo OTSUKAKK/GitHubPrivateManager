@@ -42,3 +42,7 @@ ruff check .
 GitHub Actions 執行 Python 測試及靜態檢查；**不編譯 EXE**。在 `main` 的 CI 成功後，會為新版本建立**僅包含 GitHub 自動產生原始碼壓縮檔**的 Release，並使用香港書面繁體中文版本說明。舊版 v1.0.0 EXE Release 僅作歷史保留。
 
 本專案使用香港書面繁體中文；必要技術術語保留英文。Repository 為私人專案，目前沒有對外公開授權條款。
+
+### CI Runner
+
+CI uses the dedicated private self-hosted Runner2 label `ghpm-ci` with job-local Python 3.12 via uv. The administrator-configured completion hook clears the dedicated checkout after artifacts and action post-steps; shared toolchains and caches are retained. Existing release triggers are unchanged.
